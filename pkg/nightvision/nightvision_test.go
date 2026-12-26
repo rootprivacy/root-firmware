@@ -10,15 +10,13 @@ import (
 const (
 	dark   = darkThreshold / 2
 	bright = brightThreshold * 2
-
-	// Time from a change until enough checks agreed on the next one
-	streakDuration = brightnessSettleDuration + (requiredChecks-1)*checkInterval
 )
 
 type harness struct {
-	t   *testing.T
-	n   *NightVision
-	now time.Time
+	t         *testing.T
+	n         *NightVision
+	now       time.Time
+	recording bool
 }
 
 // setupTest starts night vision in night mode with temp files in place of the LED devices
@@ -35,12 +33,16 @@ func setupTest(t *testing.T) *harness {
 	return h
 }
 
-// run feeds the lux into one check per interval for the duration
-func (h *harness) run(lux float64, recording bool, duration time.Duration) {
-	for end := h.now.Add(duration); h.now.Before(end); {
-		h.now = h.now.Add(checkInterval)
-		h.n.update(lux, recording, h.now)
+// check runs the given number of checks, spaced so that the brightness has always settled
+func (h *harness) check(count int, lux float64) {
+	for range count {
+		h.wait(brightnessSettleDuration)
+		h.n.update(lux, h.recording, h.now)
 	}
+}
+
+func (h *harness) wait(duration time.Duration) {
+	h.now = h.now.Add(duration)
 }
 
 func (h *harness) expect(s state, lights, filter string) {
@@ -57,10 +59,14 @@ func TestNightVision_SwitchesToDayAfterBrightProbe(t *testing.T) {
 	h := setupTest(t)
 	h.expect(stateNight, "1", "0")
 
-	h.run(bright, false, streakDuration)
+	h.check(requiredChecks, bright)
 	h.expect(stateProbing, "0", "1")
 
-	h.run(bright, false, brightnessSettleDuration)
+	// Ignored, the brightness is still settling
+	h.n.update(bright, false, h.now.Add(brightnessSettleDuration-1))
+	h.expect(stateProbing, "0", "1")
+
+	h.check(1, bright)
 	h.expect(stateDay, "0", "1")
 }
 
@@ -69,12 +75,12 @@ func TestNightVision_SwitchesToNightWhenDark(t *testing.T) {
 	h.n.set(stateDay, h.now)
 
 	// A dark streak that gets interrupted has to start over
-	h.run(dark, false, streakDuration-checkInterval)
-	h.run(bright, false, checkInterval)
-	h.run(dark, false, (requiredChecks-1)*checkInterval)
+	h.check(requiredChecks-1, dark)
+	h.check(1, bright)
+	h.check(requiredChecks-1, dark)
 	h.expect(stateDay, "0", "1")
 
-	h.run(dark, false, checkInterval)
+	h.check(1, dark)
 	h.expect(stateNight, "1", "0")
 }
 
@@ -82,23 +88,25 @@ func TestNightVision_FailedProbeBacksOff(t *testing.T) {
 	h := setupTest(t)
 
 	// Bright with the IR lights on, dark without them
-	h.run(bright, false, streakDuration)
-	h.run(dark, false, brightnessSettleDuration)
+	h.check(requiredChecks, bright)
+	h.check(1, dark)
 	h.expect(stateNight, "1", "0")
 
-	// Brighter than with just the IR lights
-	h.run(2*bright, false, minProbeDelay-checkInterval)
+	// Brighter than with just the IR lights, but only probed after the delay
+	h.check(requiredChecks, 2*bright)
 	h.expect(stateNight, "1", "0")
-	h.run(2*bright, false, checkInterval)
+	h.wait(minProbeDelay)
+	h.check(1, 2*bright)
 	h.expect(stateProbing, "0", "1")
 
-	h.run(dark, false, brightnessSettleDuration)
+	h.check(1, dark)
 	if h.n.probeDelay != 2*minProbeDelay {
 		t.Errorf("probeDelay = %v, want %v", h.n.probeDelay, 2*minProbeDelay)
 	}
 
 	// No further probes without more light
-	h.run(2*bright, false, time.Hour)
+	h.wait(maxProbeDelay)
+	h.check(requiredChecks, 2*bright)
 	h.expect(stateNight, "1", "0")
 }
 
@@ -107,15 +115,16 @@ func TestNightVision_StrongIRLightsNeedMoreLight(t *testing.T) {
 	const reflected = 20 * bright
 
 	// The IR lights reflected by something close
-	h.run(reflected, false, streakDuration)
-	h.run(dark, false, brightnessSettleDuration)
+	h.check(requiredChecks, reflected)
+	h.check(1, dark)
 	h.expect(stateNight, "1", "0")
 
 	// A rise within their jitter isn't probed
-	h.run(reflected+bright, false, time.Hour)
+	h.wait(maxProbeDelay)
+	h.check(requiredChecks, reflected+bright)
 	h.expect(stateNight, "1", "0")
 
-	h.run(2*reflected, false, requiredChecks*checkInterval)
+	h.check(requiredChecks, 2*reflected)
 	h.expect(stateProbing, "0", "1")
 }
 
@@ -123,14 +132,15 @@ func TestNightVision_LuxDeltaFollowsDrop(t *testing.T) {
 	h := setupTest(t)
 
 	// Infrared-heavy light that is bright in night mode but dark in day mode
-	h.run(4*bright, false, streakDuration)
-	h.run(dark, false, brightnessSettleDuration)
+	h.check(requiredChecks, 4*bright)
+	h.check(1, dark)
 	h.expect(stateNight, "1", "0")
 
 	// Once the infrared-heavy light is off, less light is enough to probe again
-	h.run(bright, false, time.Hour)
+	h.wait(maxProbeDelay)
+	h.check(requiredChecks, bright)
 	h.expect(stateNight, "1", "0")
-	h.run(2*bright, false, requiredChecks*checkInterval)
+	h.check(requiredChecks, 2*bright)
 	h.expect(stateProbing, "0", "1")
 }
 
@@ -140,15 +150,15 @@ func TestNightVision_DayDurationSetsProbeDelay(t *testing.T) {
 
 	// A short day backs off, capped at the maximum
 	h.n.set(stateDay, h.now)
-	h.run(dark, false, streakDuration)
+	h.check(requiredChecks, dark)
 	if h.n.probeDelay != maxProbeDelay {
 		t.Errorf("probeDelay after a short day = %v, want %v", h.n.probeDelay, maxProbeDelay)
 	}
 
 	// A long day resets it
 	h.n.set(stateDay, h.now)
-	h.run(bright, false, maxProbeDelay)
-	h.run(dark, false, streakDuration)
+	h.wait(maxProbeDelay)
+	h.check(requiredChecks, dark)
 	if h.n.probeDelay != minProbeDelay {
 		t.Errorf("probeDelay after a long day = %v, want %v", h.n.probeDelay, minProbeDelay)
 	}
@@ -157,10 +167,15 @@ func TestNightVision_DayDurationSetsProbeDelay(t *testing.T) {
 func TestNightVision_NoProbeWhileRecording(t *testing.T) {
 	h := setupTest(t)
 
-	h.run(bright, true, time.Minute)
+	h.recording = true
+	h.check(2*requiredChecks, bright)
 	h.expect(stateNight, "1", "0")
 
-	h.run(bright, false, requiredChecks*checkInterval)
+	// Checks from during the recording don't count
+	h.recording = false
+	h.check(requiredChecks-1, bright)
+	h.expect(stateNight, "1", "0")
+	h.check(1, bright)
 	h.expect(stateProbing, "0", "1")
 }
 
@@ -172,6 +187,7 @@ func TestInit_WithoutHardwareStaysDisabled(t *testing.T) {
 	if Init() == nil {
 		t.Fatal("Init() should fail without IR hardware")
 	}
+	Get().Check() // Would panic if it wasn't skipped, as the recorder is not initialized
 	if Get().IsBrightnessSettling() {
 		t.Error("IsBrightnessSettling() should be false without IR hardware")
 	}

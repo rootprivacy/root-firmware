@@ -17,7 +17,6 @@ var (
 )
 
 const (
-	checkInterval            = 2 * time.Second
 	darkThreshold            = 8  // Lux gate, below this -> enable night vision
 	brightThreshold          = 15 // Lux gate, above this -> disable night vision
 	requiredChecks           = 5  // Consecutive checks that have to agree to trigger a switch
@@ -41,7 +40,7 @@ func (s state) String() string {
 
 // Since the IR lights brighten the image, night mode is only disabled after a probing phase (lights off) confirms the image is bright enough
 type NightVision struct {
-	mu         sync.Mutex
+	available  bool
 	state      state
 	changedAt  time.Time
 	streak     int           // Consecutive checks in favor of switching
@@ -70,8 +69,8 @@ func Init() error {
 		// The circuit board only reacts when the level of that pin changes:
 		// From low to high: Move IR filter in (day mode)
 		// From high to low: Move IR filter out (night mode)
+		instance.available = true
 		instance.set(stateDay, time.Now())
-		go instance.loop()
 	})
 	return initErr
 }
@@ -85,21 +84,17 @@ func Get() *NightVision {
 
 // Whether the camera exposure is adapting to a light change
 func (n *NightVision) IsBrightnessSettling() bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	return time.Since(n.changedAt) < brightnessSettleDuration
 }
 
-func (n *NightVision) loop() {
-	for range time.Tick(checkInterval) {
+// Called by the ML loop so that night vision can't switch while an event is being detected
+func (n *NightVision) Check() {
+	if n.available {
 		n.update(record.Get().Lux(), record.Get().IsRecording(), time.Now())
 	}
 }
 
 func (n *NightVision) update(lux float64, recording bool, now time.Time) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	// Brightness from switch is still settling, skip re-check
 	if now.Sub(n.changedAt) < brightnessSettleDuration {
 		return

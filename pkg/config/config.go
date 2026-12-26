@@ -109,6 +109,7 @@ func (c *Config) ensureInitConfigKeys() error {
 	}
 
 	// Key for encrypting sensitive on-disk data (e.g. recordings)
+	// Stored recordings are encrypted to make them unrecoverable after a factory reset (not to avoid extraction)
 	if _, ok := c.data["fileEncryptionKeyAES256"]; !ok {
 		fileEncryptionKey := make([]byte, 32)
 		if _, err := io.ReadFull(rand.Reader, fileEncryptionKey); err != nil {

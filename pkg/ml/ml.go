@@ -85,6 +85,7 @@ func (m *ML) loop() {
 		case <-m.stopChan:
 			return
 		case <-ticker.C:
+			nightvision.Get().Check()
 			m.check()
 		}
 	}

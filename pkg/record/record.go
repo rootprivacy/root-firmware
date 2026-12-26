@@ -41,6 +41,7 @@ type Recorder struct {
 	recording      bool
 	recordPath     string
 	recordStart    time.Time
+	recordStop     time.Time
 	recordLookback bool
 	recordMic      bool // Mic state snapshotted at recording start
 	decoder        *h264Decoder
@@ -476,6 +477,9 @@ func (r *Recorder) StartRecording(outputPath string, withLookback bool) {
 	r.recording = true
 	r.recordPath = outputPath
 	r.recordStart = time.Now()
+	if !withLookback {
+		r.recordStart = r.recordStop // Split recordings (they have no lookback) continue where the previous one stopped
+	}
 	r.recordLookback = withLookback
 	r.recordMic = IsMicEnabled()
 	log.Printf("Recorder: Started recording to %s", outputPath)
@@ -491,19 +495,16 @@ func (r *Recorder) StopRecording(eventID string, eventType string, preview []byt
 	r.recording = false
 
 	// Calculate how far back to flush: recording duration + lookback
-	age := time.Since(r.recordStart)
+	r.recordStop = time.Now()
+	age := r.recordStop.Sub(r.recordStart)
 	if r.recordLookback {
 		age += globals.LookbackDuration
 	}
 
 	videoEntries := r.videoRing.flush(age)
 
-	// Only include audio if mic was enabled when recording started
-	var audioEntries []lookbackEntry
-	if r.recordMic {
-		audioEntries = r.audioRing.flush(age)
-	}
-
+	recordStop := r.recordStop
+	recordMic := r.recordMic
 	outputPath := r.recordPath
 	r.mu.Unlock()
 
@@ -519,7 +520,6 @@ func (r *Recorder) StopRecording(eventID string, eventType string, preview []byt
 
 	job := muxJob{
 		videoEntries:   videoEntries,
-		audioEntries:   audioEntries,
 		outputPath:     outputPath,
 		duration:       durationSec,
 		eventID:        eventID,
@@ -529,12 +529,18 @@ func (r *Recorder) StopRecording(eventID string, eventType string, preview []byt
 		audioDetection: audioDetection,
 	}
 
-	select {
-	case r.muxQueue <- job:
-	default:
-		log.Printf("Recorder: Mux queue full, dropping recording %s", outputPath)
-		return 0, fmt.Errorf("mux queue full")
-	}
+	go func() {
+		// Only include audio if mic was enabled when recording started
+		if recordMic {
+			time.Sleep(time.Second)
+			job.audioEntries = r.audioRing.flush(time.Since(recordStop) + age + time.Second) // Extra second before and after, since audio chunks don't line up with the video
+		}
+		select {
+		case r.muxQueue <- job:
+		default:
+			log.Printf("Recorder: Mux queue full, dropping recording %s", outputPath)
+		}
+	}()
 
 	return duration, nil
 }

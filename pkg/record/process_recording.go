@@ -94,6 +94,8 @@ func muxAudio(entries []lookbackEntry, videoEntries []lookbackEntry, outputPath 
 			gaps = append(gaps, timeRange{videoEntries[i-1].timestamp, videoEntries[i-1].timestamp.Add(extra)})
 		}
 	}
+	videoEnd := videoEntries[len(videoEntries)-1].timestamp
+	gaps = append(gaps, timeRange{videoEnd, videoEnd.Add(time.Minute)}) // Also cut audio after the video
 
 	var pcm bytes.Buffer
 	var prev lookbackEntry

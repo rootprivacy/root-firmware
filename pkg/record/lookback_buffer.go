@@ -48,8 +48,6 @@ func (lb *lookbackBuffer) push(data []byte) {
 }
 
 // flush returns entries from the last maxAge, oldest first
-// They reference the ring's byte slices directly — callers must
-// consume them before the ring overwrites those slots
 func (lb *lookbackBuffer) flush(maxAge time.Duration) []lookbackEntry {
 	lb.mu.Lock()
 	defer lb.mu.Unlock()
