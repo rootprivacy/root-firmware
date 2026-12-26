@@ -1,10 +1,12 @@
 package events
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -166,7 +168,7 @@ func Get() *Storage {
 
 // SaveRecording saves a recording with event metadata and preview thumbnail
 // Handles cleanup automatically to ensure minFreeSpace
-func (s *Storage) SaveRecording(eventID string, filePath string, duration float64, eventType string, preview []byte, videoDetection *VideoDetectionResult, audioDetection *AudioDetectionResult) error {
+func (s *Storage) SaveRecording(eventID string, filePath string, timestamp time.Time, duration float64, eventType string, preview []byte, videoDetection *VideoDetectionResult, audioDetection *AudioDetectionResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -186,7 +188,7 @@ func (s *Storage) SaveRecording(eventID string, filePath string, duration float6
 	// which is better than orphaned files that will never be cleaned up
 	event := Event{
 		ID:             eventID,
-		Timestamp:      time.Now().UnixMilli(),
+		Timestamp:      time.Now().Add(-time.Since(timestamp)).UnixMilli(), // Correct even if the system clock was synced since the start (Go's time.Now() carries an internal counter next to the timestamp)
 		Duration:       duration,
 		EventType:      eventType,
 		VideoDetection: videoDetection,
@@ -199,6 +201,7 @@ func (s *Storage) SaveRecording(eventID string, filePath string, duration float6
 	}
 
 	eventLog.Events = append(eventLog.Events, event)
+	slices.SortStableFunc(eventLog.Events, func(a, b Event) int { return cmp.Compare(a.Timestamp, b.Timestamp) }) // Recordings may finish processing out of order, always sort by timestamp
 	if err := s.writeEventLog(eventLog); err != nil {
 		return err
 	}

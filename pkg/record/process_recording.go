@@ -22,6 +22,7 @@ type muxJob struct {
 	videoEntries   []lookbackEntry
 	audioEntries   []lookbackEntry
 	outputPath     string
+	timestamp      time.Time
 	duration       float64
 	eventID        string
 	eventType      string
@@ -38,7 +39,7 @@ func (r *Recorder) muxWorker() {
 			continue
 		}
 		muxAudio(job.audioEntries, job.videoEntries, job.outputPath)
-		if err := events.Get().SaveRecording(job.eventID, job.outputPath, job.duration, job.eventType, job.preview, job.videoDetection, job.audioDetection); err != nil {
+		if err := events.Get().SaveRecording(job.eventID, job.outputPath, job.timestamp, job.duration, job.eventType, job.preview, job.videoDetection, job.audioDetection); err != nil {
 			log.Printf("Recorder: Failed to save recording %s: %v", job.eventID, err)
 		}
 	}

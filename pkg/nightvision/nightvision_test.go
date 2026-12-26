@@ -146,7 +146,7 @@ func TestNightVision_LuxDeltaFollowsDrop(t *testing.T) {
 
 func TestNightVision_DayDurationSetsProbeDelay(t *testing.T) {
 	h := setupTest(t)
-	h.n.probeDelay = maxProbeDelay
+	h.n.probeDelay = maxProbeDelay - time.Second
 
 	// A short day backs off, capped at the maximum
 	h.n.set(stateDay, h.now)

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 
@@ -287,6 +288,34 @@ func TestGetEventLogPaginated_Filtering(t *testing.T) {
 	}
 	if events[0].ID != "3" {
 		t.Errorf("combined filter: got ID %s, want 3", events[0].ID)
+	}
+}
+
+func TestSaveRecording_SortsByStart(t *testing.T) {
+	cleanup := setupTestStorage(t)
+	defer cleanup()
+
+	if err := Init(); err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	// The later recording is saved first
+	for i, id := range []string{"later", "earlier"} {
+		path := filepath.Join(t.TempDir(), "temp.mp4")
+		if err := os.WriteFile(path, []byte("video"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := Get().SaveRecording(id, path, time.Now().Add(-time.Duration(i)*time.Minute), 1, TypePerson, nil, nil, nil); err != nil {
+			t.Fatalf("SaveRecording() error = %v", err)
+		}
+	}
+
+	eventLog, err := Get().readEventLog()
+	if err != nil {
+		t.Fatalf("readEventLog() error = %v", err)
+	}
+	if len(eventLog.Events) != 2 || eventLog.Events[0].ID != "earlier" || eventLog.Events[1].ID != "later" {
+		t.Errorf("events = %+v, want earlier, later", eventLog.Events)
 	}
 }
 

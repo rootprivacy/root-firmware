@@ -503,6 +503,7 @@ func (r *Recorder) StopRecording(eventID string, eventType string, preview []byt
 
 	videoEntries := r.videoRing.flush(age)
 
+	recordStart := r.recordStart
 	recordStop := r.recordStop
 	recordMic := r.recordMic
 	outputPath := r.recordPath
@@ -521,6 +522,7 @@ func (r *Recorder) StopRecording(eventID string, eventType string, preview []byt
 	job := muxJob{
 		videoEntries:   videoEntries,
 		outputPath:     outputPath,
+		timestamp:      recordStart,
 		duration:       durationSec,
 		eventID:        eventID,
 		eventType:      eventType,
