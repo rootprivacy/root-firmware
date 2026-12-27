@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
 	rootproto "github.com/rootprivacy/root-e2ee-protocol/go-server"
 
 	"root-firmware/pkg/devices"
+	"root-firmware/pkg/notifications"
 	"root-firmware/pkg/qr"
 	"root-firmware/pkg/record"
 	"root-firmware/pkg/sfx"
@@ -173,6 +175,10 @@ func (b *Pairing) PairDevice(deviceID, deviceName string, devicePublicKey []byte
 
 	// Invalidate code after successful pairing
 	b.code = nil
+
+	// Notify other paired devices of the newly paired one
+	others := slices.DeleteFunc(devices.Get().GetAll(), func(d devices.Device) bool { return d.ID == deviceID })
+	notifications.Get().Send(notifications.Notification{Title: "New device paired"}, others)
 
 	// Play success sound
 	sfx.Get().PlayPairingSuccess()

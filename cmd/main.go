@@ -69,12 +69,16 @@ func main() {
 	}
 
 	// Register callbacks
-	devices.Get().OnRemove(func(deviceID string) {
-		if err := notifications.Get().Disable(deviceID); err != nil {
-			log.Printf("Failed to disable notifications for removed device %s: %v", deviceID, err)
+	devices.Get().OnRemove(func(device devices.Device, removedByDeviceID string) {
+		if removedByDeviceID != device.ID {
+			// Disable deletes the push token, so send notification first
+			notifications.Get().Send(notifications.Notification{Title: "No longer paired"}, []devices.Device{device})
 		}
-		if err := relaycomm.Get().ClearClient(deviceID); err != nil {
-			log.Printf("Failed to clear client state for removed device %s: %v", deviceID, err)
+		if err := notifications.Get().Disable(device.ID); err != nil {
+			log.Printf("Failed to disable notifications for removed device %s: %v", device.ID, err)
+		}
+		if err := relaycomm.Get().ClearClient(device.ID); err != nil {
+			log.Printf("Failed to clear client state for removed device %s: %v", device.ID, err)
 		}
 	})
 	record.Get().OnMicChanged = relaycomm.SyncAudioStreams

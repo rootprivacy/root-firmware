@@ -74,20 +74,20 @@ func TestAdd_NewDevice(t *testing.T) {
 		t.Fatalf("GetAll() = %d devices, want 1", len(devices))
 	}
 
-	dev := devices[0]
-	if dev.ID != "device-123" {
-		t.Errorf("device.ID = %s, want device-123", dev.ID)
+	device := devices[0]
+	if device.ID != "device-123" {
+		t.Errorf("device.ID = %s, want device-123", device.ID)
 	}
-	if dev.Name != "Test Device" {
-		t.Errorf("device.Name = %s, want Test Device", dev.Name)
+	if device.Name != "Test Device" {
+		t.Errorf("device.Name = %s, want Test Device", device.Name)
 	}
-	if string(dev.PublicKey) != string(pubKey) {
-		t.Errorf("device.PublicKey = %v, want %v", dev.PublicKey, pubKey)
+	if string(device.PublicKey) != string(pubKey) {
+		t.Errorf("device.PublicKey = %v, want %v", device.PublicKey, pubKey)
 	}
-	if dev.ProductAlias != "My ROOT Observer" {
-		t.Errorf("device.ProductAlias = %s, want My ROOT Observer", dev.ProductAlias)
+	if device.ProductAlias != "My ROOT Observer" {
+		t.Errorf("device.ProductAlias = %s, want My ROOT Observer", device.ProductAlias)
 	}
-	if dev.PairedAt <= 0 {
+	if device.PairedAt <= 0 {
 		t.Error("device.PairedAt should be set")
 	}
 }
@@ -113,11 +113,11 @@ func TestAdd_ReplacesExistingDevice(t *testing.T) {
 		t.Fatalf("GetAll() = %d devices, want 1 (should replace, not duplicate)", len(devices))
 	}
 
-	dev := devices[0]
-	if dev.Name != "New Name" {
-		t.Errorf("device.Name = %s, want New Name", dev.Name)
+	device := devices[0]
+	if device.Name != "New Name" {
+		t.Errorf("device.Name = %s, want New Name", device.Name)
 	}
-	if string(dev.PublicKey) != string(newKey) {
+	if string(device.PublicKey) != string(newKey) {
 		t.Errorf("device.PublicKey not updated")
 	}
 }
@@ -145,15 +145,15 @@ func TestGetByID_Found(t *testing.T) {
 	d := Get()
 	d.Add("device-123", "Test Device", []byte{0x01, 0x02}, rootproto.KeyTypeP256)
 
-	dev, found := d.GetByID("device-123")
+	device, found := d.GetByID("device-123")
 	if !found {
 		t.Fatal("GetByID() found = false, want true")
 	}
-	if dev.ID != "device-123" {
-		t.Errorf("device.ID = %s, want device-123", dev.ID)
+	if device.ID != "device-123" {
+		t.Errorf("device.ID = %s, want device-123", device.ID)
 	}
-	if dev.Name != "Test Device" {
-		t.Errorf("device.Name = %s, want Test Device", dev.Name)
+	if device.Name != "Test Device" {
+		t.Errorf("device.Name = %s, want Test Device", device.Name)
 	}
 }
 
@@ -164,12 +164,12 @@ func TestGetByID_NotFound(t *testing.T) {
 	d := Get()
 	d.Add("device-123", "Test Device", []byte{0x01}, rootproto.KeyTypeP256)
 
-	dev, found := d.GetByID("nonexistent")
+	device, found := d.GetByID("nonexistent")
 	if found {
 		t.Error("GetByID() found = true, want false")
 	}
-	if dev != nil {
-		t.Errorf("GetByID() = %v, want nil", dev)
+	if device != nil {
+		t.Errorf("GetByID() = %v, want nil", device)
 	}
 }
 
@@ -186,9 +186,9 @@ func TestRenewKey_Success(t *testing.T) {
 		t.Fatalf("RenewKey() error = %v", err)
 	}
 
-	dev, _ := d.GetByID("device-123")
-	if string(dev.PublicKey) != string(newKey) {
-		t.Errorf("PublicKey = %v, want %v", dev.PublicKey, newKey)
+	device, _ := d.GetByID("device-123")
+	if string(device.PublicKey) != string(newKey) {
+		t.Errorf("PublicKey = %v, want %v", device.PublicKey, newKey)
 	}
 }
 
@@ -216,9 +216,9 @@ func TestSetProductAlias_Success(t *testing.T) {
 		t.Fatalf("SetProductAlias() error = %v", err)
 	}
 
-	dev, _ := d.GetByID("device-123")
-	if dev.ProductAlias != "Living Room Camera" {
-		t.Errorf("ProductAlias = %s, want Living Room Camera", dev.ProductAlias)
+	device, _ := d.GetByID("device-123")
+	if device.ProductAlias != "Living Room Camera" {
+		t.Errorf("ProductAlias = %s, want Living Room Camera", device.ProductAlias)
 	}
 }
 
@@ -260,7 +260,7 @@ func TestRemove_Success(t *testing.T) {
 	d.Add("device-1", "Device One", []byte{0x01}, rootproto.KeyTypeP256)
 	d.Add("device-2", "Device Two", []byte{0x02}, rootproto.KeyTypeP256)
 
-	err := d.Remove("device-1")
+	err := d.Remove("device-1", "device-2")
 	if err != nil {
 		t.Fatalf("Remove() error = %v", err)
 	}
@@ -282,7 +282,7 @@ func TestRemove_NonexistentDevice(t *testing.T) {
 	d.Add("device-1", "Device One", []byte{0x01}, rootproto.KeyTypeP256)
 
 	// Removing nonexistent device should not error (idempotent)
-	err := d.Remove("nonexistent")
+	err := d.Remove("nonexistent", "device-1")
 	if err != nil {
 		t.Errorf("Remove() error = %v, want nil", err)
 	}
@@ -299,11 +299,21 @@ func TestRemove_CallbackRunsWithoutLock(t *testing.T) {
 	defer cleanup()
 
 	d := Get()
-	d.OnRemove(func(string) {
+	d.Add("device-1", "Device One", []byte{0x01}, rootproto.KeyTypeP256)
+	calls := 0
+	d.OnRemove(func(device Device, removedByDeviceID string) {
 		if !d.mu.TryLock() {
 			t.Fatal("onRemove callback ran while holding the lock")
 		}
 		d.mu.Unlock()
+		if device.Name != "Device One" || removedByDeviceID != "device-2" {
+			t.Errorf("callback got device %q removed by %q", device.Name, removedByDeviceID)
+		}
+		calls++
 	})
-	d.Remove("device-1")
+	d.Remove("device-1", "device-2")
+	d.Remove("device-1", "device-2") // Already removed
+	if calls != 1 {
+		t.Errorf("callback ran %d times, want 1", calls)
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/gofrs/uuid"
 
 	"root-firmware/pkg/config"
+	"root-firmware/pkg/devices"
 	"root-firmware/pkg/events"
 	"root-firmware/pkg/globals"
 	"root-firmware/pkg/nightvision"
@@ -210,7 +211,11 @@ func (m *ML) check() {
 			}
 		}
 		if !events.IsEventTypeMuted(eventType) {
-			notifications.Get().SendEventToAll(eventType, m.recordingID, m.recordingPreview)
+			notifications.Get().Send(notifications.Notification{
+				Title:   eventType + " detected",
+				EventID: m.recordingID,
+				Preview: m.recordingPreview,
+			}, devices.Get().GetAll())
 		}
 	} else if time.Since(m.recordingStart) >= m.recordingSplitAfter {
 		// Split recording if duration limit reached

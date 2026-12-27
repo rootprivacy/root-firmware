@@ -128,7 +128,7 @@ func handleRemoveDevice(clientID string, payload []byte, respond rootproto.Respo
 	if err := cbor.Unmarshal(payload, &req); err != nil {
 		return errorReply("Invalid payload")
 	}
-	if err := devices.Get().Remove(req.TargetDeviceID); err != nil {
+	if err := devices.Get().Remove(req.TargetDeviceID, clientID); err != nil {
 		return errorReply(err.Error())
 	}
 	return successReply(map[string]any{"removedDeviceId": req.TargetDeviceID})
@@ -451,15 +451,23 @@ func handleReset(clientID string, payload []byte, respond rootproto.RespondFn) a
 	if status == updater.StatusDownloading || status == updater.StatusInstalling {
 		return errorReply("Cannot reset while update is in progress")
 	}
-	// Run as independent systemd unit so cleanup happens after firmware has stopped
+
+	others := slices.DeleteFunc(devices.Get().GetAll(), func(d devices.Device) bool { return d.ID == clientID })
+	notifications.Get().Send(notifications.Notification{Title: "Product factory reset"}, others)
+
 	go func() {
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(2 * time.Second) // Leave time to send the handler reply and notifications
+
+		// Run as independent systemd unit so cleanup happens after firmware has stopped
+		// fstrim makes the SD card discard the deleted data (best effort, not all cards support)
 		exec.Command("systemd-run", "--unit=factory-reset", "--no-block", "bash", "-c",
 			`systemctl stop root-firmware
 			nmcli -t -f UUID,TYPE connection show 2>/dev/null | while IFS=: read -r uuid type; do
 				[ "$type" = "802-11-wireless" ] && nmcli connection delete uuid "$uuid" 2>/dev/null
 			done
 			rm -rf `+globals.DataDir+`/* `+globals.FirmwareDataDir+`
+			sync
+			timeout 60 fstrim `+globals.DataDir+`
 			reboot`,
 		).Run()
 	}()

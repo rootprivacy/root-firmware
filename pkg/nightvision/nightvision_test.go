@@ -3,6 +3,7 @@ package nightvision
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -181,7 +182,10 @@ func TestNightVision_NoProbeWhileRecording(t *testing.T) {
 
 func TestInit_WithoutHardwareStaysDisabled(t *testing.T) {
 	origLights := lightsPath
-	t.Cleanup(func() { lightsPath = origLights })
+	t.Cleanup(func() {
+		lightsPath = origLights
+		instance, once = nil, sync.Once{}
+	})
 	lightsPath = filepath.Join(t.TempDir(), "missing")
 
 	if Init() == nil {

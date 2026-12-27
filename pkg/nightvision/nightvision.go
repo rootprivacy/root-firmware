@@ -17,10 +17,10 @@ var (
 )
 
 const (
-	darkThreshold            = 8  // Lux gate, below this -> enable night vision
-	brightThreshold          = 15 // Lux gate, above this -> disable night vision
-	requiredChecks           = 5  // Consecutive checks that have to agree to trigger a switch
-	brightnessSettleDuration = 3 * time.Second
+	darkThreshold            = 8               // Lux gate, below this -> enable night vision
+	brightThreshold          = 15              // Lux gate, above this -> disable night vision
+	requiredChecks           = 5               // Consecutive checks that have to agree to trigger a switch
+	brightnessSettleDuration = 5 * time.Second // Auto exposure settles within ~3s, white balance takes 5-6s
 	minProbeDelay            = time.Minute
 	maxProbeDelay            = 4 * time.Minute
 	irLuxTolerance           = 0.25 // Share of irLuxDelta ignored as fluctuation

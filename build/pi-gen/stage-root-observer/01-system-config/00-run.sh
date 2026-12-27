@@ -60,8 +60,6 @@ EOF
 
 # Disable unwanted services
 on_chroot << EOF
-systemctl disable dphys-swapfile.service || true
-systemctl mask dphys-swapfile.service || true
 systemctl disable avahi-daemon.service || true
 systemctl disable avahi-daemon.socket || true
 systemctl mask avahi-daemon.service || true
@@ -71,7 +69,6 @@ systemctl disable apt-daily-upgrade.timer || true
 systemctl disable dpkg-db-backup.timer || true
 systemctl mask systemd-growfs-root.service || true
 systemctl mask rpi-resize.service || true
-systemctl mask rpi-resize-swap-file.service || true
 systemctl mask alsa-restore.service || true
 systemctl mask alsa-state.service || true
 EOF
@@ -120,6 +117,13 @@ cat > "${ROOTFS_DIR}/etc/systemd/journald.conf.d/volatile.conf" << 'JOURNALD'
 Storage=volatile
 RuntimeMaxUse=16M
 JOURNALD
+
+# Disable swap file to reduce SD card wear (but do allow zram compression)
+install -d "${ROOTFS_DIR}/etc/rpi/swap.conf.d"
+cat > "${ROOTFS_DIR}/etc/rpi/swap.conf.d/zram-only.conf" << 'SWAP'
+[Main]
+Mechanism=zram
+SWAP
 
 # Create data directory mount point
 install -d "${ROOTFS_DIR}/data"

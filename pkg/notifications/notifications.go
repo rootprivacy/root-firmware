@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,31 +25,40 @@ const (
 	httpTimeout            = 10 * time.Second
 )
 
-// NotificationDevice represents a device registered to receive push notifications
+// NotificationDevice is a device registered to receive notifications
 type NotificationDevice struct {
 	DeviceID string `cbor:"deviceId"`
 	FCMToken string `cbor:"fcmToken"`
 }
 
+type Notification struct {
+	Title   string
+	EventID string // Only for event detections (cooldown applies + at-home detection)
+	Preview []byte
+}
+
 type pendingNotification struct {
-	title, eventID string
-	preview        []byte
-	sending        bool
+	Notification
+	body    string
+	sending bool
 }
 
 type Notifications struct {
-	mu             sync.Mutex
-	lastNotifiedAt time.Time
-	pending        map[string]*pendingNotification // Most recent undelivered notification per device
+	mu          sync.Mutex
+	lastEventAt time.Time
+	queue       map[string]*pendingNotification // Most recent undelivered notification per device
 }
 
 var instance *Notifications
 var once sync.Once
-var httpClient = &http.Client{Timeout: httpTimeout}
+var httpClient *http.Client
 
 func Init() {
 	once.Do(func() {
-		instance = &Notifications{pending: make(map[string]*pendingNotification)}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DisableKeepAlives = true // An old connection may be dead
+		httpClient = &http.Client{Timeout: httpTimeout, Transport: transport}
+		instance = &Notifications{queue: make(map[string]*pendingNotification)}
 	})
 }
 
@@ -93,7 +103,7 @@ func (n *Notifications) Enable(deviceID, fcmToken string) error {
 func (n *Notifications) Disable(deviceID string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	delete(n.pending, deviceID)
+	delete(n.queue, deviceID)
 	return config.Get().SetKey("notificationDevices", n.entriesWithout(deviceID))
 }
 
@@ -101,13 +111,7 @@ func (n *Notifications) Disable(deviceID string) error {
 func (n *Notifications) IsEnabled(deviceID string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-
-	for _, entry := range n.getEntries() {
-		if entry.DeviceID == deviceID {
-			return true
-		}
-	}
-	return false
+	return n.getToken(deviceID) != ""
 }
 
 // GetCooldownMinutes returns the configured notification cooldown in minutes (0 = off)
@@ -125,27 +129,24 @@ func (n *Notifications) SetCooldownMinutes(minutes int) error {
 	return config.Get().SetKey("notificationCooldownMinutes", minutes)
 }
 
-// SendEventToAll queues an event notification for all registered devices and sends it in the background
-// If preview is non-nil, it is encrypted per-device and uploaded for rich notifications
-func (n *Notifications) SendEventToAll(eventType string, eventID string, preview []byte) {
-	if eventType == "" {
-		log.Printf("Notifications: SendEventToAll called with empty event type")
-		return
-	}
-
-	cooldown := n.GetCooldownMinutes() // Get before holding notifications lock as it holds another lock internally
-
+// Send broadcasts a notification to all (passed) devices that have notifications enabled
+func (n *Notifications) Send(notification Notification, devices []devices.Device) {
 	n.mu.Lock()
-	if cooldown > 0 && !n.lastNotifiedAt.IsZero() && time.Since(n.lastNotifiedAt) < time.Duration(cooldown)*time.Minute {
-		n.mu.Unlock()
-		return
+	// If it's an event, apply the event detection cooldown
+	if notification.EventID != "" {
+		if time.Since(n.lastEventAt) < time.Duration(n.GetCooldownMinutes())*time.Minute {
+			n.mu.Unlock()
+			return
+		}
+		n.lastEventAt = time.Now()
 	}
-	title := strings.ToUpper(eventType + " detected")
-	for _, entry := range n.getEntries() {
-		// One per device so in-flight state isn't shared, replaces any older undelivered notification
-		n.pending[entry.DeviceID] = &pendingNotification{title: title, eventID: eventID, preview: preview}
+	// Schedule notification to queue
+	for _, device := range devices {
+		if n.getToken(device.ID) != "" {
+			// Replaces any older undelivered notification
+			n.queue[device.ID] = &pendingNotification{Notification: notification, body: device.ProductAlias}
+		}
 	}
-	n.lastNotifiedAt = time.Now()
 	n.mu.Unlock()
 
 	n.SendPending()
@@ -159,39 +160,28 @@ func (n *Notifications) SendPending() {
 		return
 	}
 
-	productPrivateKey, err := config.Get().GetProductPrivateKeyP256()
-	if err != nil {
-		log.Printf("Notifications: Failed to get product private key: %v", err)
-		return
-	}
-
-	for _, entry := range n.getEntries() {
-		dev, paired := devices.Get().GetByID(entry.DeviceID)
-		if !paired {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for deviceID, queued := range n.queue {
+		if queued.sending { // Already in flight
 			continue
 		}
-
-		n.mu.Lock()
-		p := n.pending[entry.DeviceID]
-		if p == nil || p.sending { // Nothing pending or already in flight
-			n.mu.Unlock()
+		// Look up the token when sending, since it may have changed while the notification was queued
+		token := n.getToken(deviceID)
+		if token == "" {
+			delete(n.queue, deviceID)
 			continue
 		}
-		p.sending = true
-		n.mu.Unlock()
+		queued.sending = true
 
 		go func() {
-			var imageURL string
-			if p.preview != nil {
-				imageURL = n.uploadEncryptedPreview(relayDomain, productPrivateKey, dev.PublicKey, p.preview)
-			}
-			sent := n.sendNotification(relayDomain, entry.FCMToken, p.title, dev.ProductAlias, productID, p.eventID, imageURL)
+			sent := n.sendNotification(relayDomain, productID, deviceID, token, queued)
 
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			p.sending = false // Unsent notifications stay pending for the next retry
-			if sent && n.pending[entry.DeviceID] == p {
-				delete(n.pending, entry.DeviceID)
+			queued.sending = false // Unsent notifications stay pending for the next retry
+			if sent && n.queue[deviceID] == queued {
+				delete(n.queue, deviceID)
 			}
 		}()
 	}
@@ -208,16 +198,21 @@ func (n *Notifications) getRelayAndProductID() (string, string, error) {
 	return relayDomain, productID, nil
 }
 
-func (n *Notifications) sendNotification(relayDomain, fcmToken, title, body, productID, eventID, imageURL string) bool {
+func (n *Notifications) sendNotification(relayDomain, productID, deviceID, fcmToken string, notification *pendingNotification) bool {
+	title := strings.ToUpper(notification.Title)
 	data := map[string]string{
-		"productId": productID,
-		"eventId":   eventID,
-		"title":     title,
-		"body":      body,
+		"title": title,
+		"body":  notification.body,
 	}
-	if imageURL != "" {
-		data["imageUrl"] = imageURL
-		data["imageEncrypted"] = "true"
+	if notification.EventID != "" {
+		data["eventId"] = notification.EventID
+		data["productId"] = productID // Lets the client mute events of nearby products (at-home detection)
+	}
+	if notification.Preview != nil {
+		if imageURL := n.uploadEncryptedPreview(relayDomain, deviceID, notification.Preview); imageURL != "" {
+			data["imageUrl"] = imageURL
+			data["imageEncrypted"] = "true"
+		}
 	}
 
 	// Data-only message without a top-level "notification" key so Android always
@@ -234,7 +229,7 @@ func (n *Notifications) sendNotification(relayDomain, fcmToken, title, body, pro
 				"aps": map[string]any{
 					"alert": map[string]string{
 						"title": title,
-						"body":  body,
+						"body":  notification.body,
 					},
 					"sound":           "default",
 					"mutable-content": 1,
@@ -260,8 +255,19 @@ func (n *Notifications) sendNotification(relayDomain, fcmToken, title, body, pro
 
 // uploadEncryptedPreview encrypts the preview for a specific device and uploads it to the relay
 // Returns the image URL, or empty string on failure
-func (n *Notifications) uploadEncryptedPreview(relayDomain string, productPrivateKey, devicePublicKey, preview []byte) string {
-	session, err := rootproto.DeriveSessionP256(productPrivateKey, devicePublicKey)
+func (n *Notifications) uploadEncryptedPreview(relayDomain, deviceID string, preview []byte) string {
+	device, paired := devices.Get().GetByID(deviceID)
+	if !paired {
+		return ""
+	}
+
+	productPrivateKey, err := config.Get().GetProductPrivateKeyP256()
+	if err != nil {
+		log.Printf("Notifications: Failed to get product private key: %v", err)
+		return ""
+	}
+
+	session, err := rootproto.DeriveSessionP256(productPrivateKey, device.PublicKey)
 	if err != nil {
 		log.Printf("Notifications: Failed to derive session: %v", err)
 		return ""
@@ -304,13 +310,17 @@ func postToRelay(url, contentType string, body []byte) (*http.Response, error) {
 }
 
 func (n *Notifications) entriesWithout(deviceID string) []NotificationDevice {
-	filtered := []NotificationDevice{}
+	return slices.DeleteFunc(n.getEntries(), func(e NotificationDevice) bool { return e.DeviceID == deviceID })
+}
+
+// getToken returns the push token of a device (empty = device not registered for notifications)
+func (n *Notifications) getToken(deviceID string) string {
 	for _, entry := range n.getEntries() {
-		if entry.DeviceID != deviceID {
-			filtered = append(filtered, entry)
+		if entry.DeviceID == deviceID {
+			return entry.FCMToken
 		}
 	}
-	return filtered
+	return ""
 }
 
 func (n *Notifications) getEntries() []NotificationDevice {

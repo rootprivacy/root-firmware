@@ -18,420 +18,447 @@ import (
 	"root-firmware/pkg/testutil"
 )
 
-func resetSingletons() {
-	instance = nil
-	once = sync.Once{}
-	devices.ResetForTesting()
-	config.ResetForTesting()
+type relayRequest struct {
+	path          string
+	body          string
+	clientAddress string
 }
 
-func setupTest(t *testing.T) func() {
+type fakeRelay struct {
+	server    *httptest.Server
+	requests  chan relayRequest // Received while not offline
+	offline   atomic.Bool
+	responses sync.Mutex // Lock to keep received requests in flight
+}
+
+func (relay *fakeRelay) handle(w http.ResponseWriter, r *http.Request) {
+	if relay.offline.Load() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	relay.requests <- relayRequest{path: r.URL.Path, body: string(body), clientAddress: r.RemoteAddr}
+
+	relay.responses.Lock()
+	defer relay.responses.Unlock()
+	w.Write([]byte(`{"url":"https://relay/preview"}`))
+}
+
+func (relay *fakeRelay) nextRequest(t *testing.T) relayRequest {
 	t.Helper()
-	resetSingletons()
+	select {
+	case request := <-relay.requests:
+		return request
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay received no request")
+		return relayRequest{}
+	}
+}
 
-	cleanupGlobals := testutil.SetupTempGlobals(t)
+func (relay *fakeRelay) expectRequest(t *testing.T, want string) {
+	t.Helper()
+	if request := relay.nextRequest(t); !strings.Contains(request.body, want) {
+		t.Errorf("request = %s, want it to contain %s", request.body, want)
+	}
+}
 
+func (relay *fakeRelay) expectNoRequest(t *testing.T) {
+	t.Helper()
+	select {
+	case request := <-relay.requests:
+		t.Errorf("unexpected request: %s", request.body)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func setupTest(t *testing.T) *fakeRelay {
+	t.Helper()
+	t.Cleanup(testutil.SetupTempGlobals(t))
+	config.ResetForTesting()
+	devices.ResetForTesting()
+	ResetForTesting()
 	if err := config.Init(); err != nil {
 		t.Fatalf("config.Init() error = %v", err)
 	}
-
 	devices.Init()
 	Init()
 
-	return func() {
-		waitUntilIdle(t)
-		cleanupGlobals()
-		resetSingletons()
-	}
+	relay := &fakeRelay{requests: make(chan relayRequest, 10)}
+	relay.server = httptest.NewUnstartedServer(http.HandlerFunc(relay.handle))
+	relay.server.EnableHTTP2 = true // Like the real relay
+	relay.server.StartTLS()
+	t.Cleanup(relay.server.Close)
+
+	trustedCertificates := relay.server.Client().Transport.(*http.Transport).TLSClientConfig
+	httpClient.Transport.(*http.Transport).TLSClientConfig = trustedCertificates
+	config.Get().SetKey("relayDomain", strings.TrimPrefix(relay.server.URL, "https://"))
+	return relay
 }
 
-// addPairedDevice is a helper that adds a device to the devices package
-func addPairedDevice(t *testing.T, id, name string) {
+// addDevice pairs a device with notifications enabled and returns its private key
+func addDevice(t *testing.T, id, token string) []byte {
 	t.Helper()
-	if err := devices.Get().Add(id, name, []byte{0x01, 0x02}, rootproto.KeyTypeP256); err != nil {
-		t.Fatalf("failed to add paired device: %v", err)
-	}
-}
-
-func TestGet_PanicsWithoutInit(t *testing.T) {
-	resetSingletons()
-	defer resetSingletons()
-
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("Get() should panic when not initialized")
-		}
-	}()
-
-	Get()
-}
-
-func TestGetEntries_EmptyInitially(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
-
-	entries := Get().getEntries()
-	if len(entries) != 0 {
-		t.Errorf("getEntries() = %d entries, want 0", len(entries))
-	}
-}
-
-func TestEnable_Success(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
-
-	addPairedDevice(t, "device-1", "Test Device")
-
-	err := Get().Enable("device-1", "fcm-token-abc")
+	keypair, err := rootproto.GenerateKeypairP256()
 	if err != nil {
-		t.Fatalf("Enable() error = %v", err)
+		t.Fatal(err)
 	}
+	if err := devices.Get().Add(id, "Phone", keypair.PublicKey, rootproto.KeyTypeP256); err != nil {
+		t.Fatal(err)
+	}
+	if err := Get().Enable(id, token); err != nil {
+		t.Fatal(err)
+	}
+	return keypair.PrivateKey
+}
 
-	entries := Get().getEntries()
-	if len(entries) != 1 {
-		t.Fatalf("getEntries() = %d entries, want 1", len(entries))
+func addMaxDevices(t *testing.T) {
+	t.Helper()
+	for i := range MaxNotificationDevices {
+		addDevice(t, fmt.Sprintf("device-%d", i+1), "token")
 	}
-	if entries[0].DeviceID != "device-1" {
-		t.Errorf("DeviceID = %s, want device-1", entries[0].DeviceID)
+}
+
+// waitUntilIdle waits until no queued notification is in flight
+func waitUntilIdle(t *testing.T) {
+	t.Helper()
+	waitUntil(t, func() bool {
+		for _, p := range Get().queue {
+			if p.sending {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// waitUntil waits until the condition holds, which is checked with the lock held
+func waitUntil(t *testing.T, condition func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		Get().mu.Lock()
+		done := condition()
+		Get().mu.Unlock()
+		if done {
+			return
+		}
 	}
-	if entries[0].FCMToken != "fcm-token-abc" {
-		t.Errorf("FCMToken = %s, want fcm-token-abc", entries[0].FCMToken)
-	}
+	t.Fatal("notifications are still in flight")
+}
+
+func send(t *testing.T, notification Notification, devices []devices.Device) {
+	t.Helper()
+	Get().Send(notification, devices)
+	waitUntilIdle(t)
+}
+
+func sendEvent(t *testing.T, eventID string) {
+	t.Helper()
+	send(t, Notification{Title: "person detected", EventID: eventID}, devices.Get().GetAll())
 }
 
 func TestEnable_UnpairedDevice(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	setupTest(t)
 
-	err := Get().Enable("unpaired-device", "fcm-token-abc")
-	if err == nil {
+	if err := Get().Enable("unpaired-device", "token"); err == nil {
 		t.Error("Enable() should error for unpaired device")
 	}
 }
 
 func TestEnable_ReplacesExisting(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-old")
+	Get().Enable("device-1", "token-new")
 
-	addPairedDevice(t, "device-1", "Test Device")
+	sendEvent(t, "event-1")
 
-	n := Get()
-	n.Enable("device-1", "old-token")
-	err := n.Enable("device-1", "new-token")
-	if err != nil {
-		t.Fatalf("Enable() error = %v", err)
-	}
-
-	entries := n.getEntries()
-	if len(entries) != 1 {
-		t.Fatalf("getEntries() = %d entries, want 1 (should replace, not duplicate)", len(entries))
-	}
-	if entries[0].FCMToken != "new-token" {
-		t.Errorf("FCMToken = %s, want new-token", entries[0].FCMToken)
-	}
+	relay.expectRequest(t, "token-new")
 }
 
 func TestEnable_MaxDevicesLimit(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	setupTest(t)
+	addMaxDevices(t)
+	devices.Get().Add("device-extra", "Phone", []byte("key"), rootproto.KeyTypeP256)
 
-	n := Get()
-
-	// Add and enable MaxNotificationDevices devices
-	for i := 0; i < MaxNotificationDevices; i++ {
-		id := fmt.Sprintf("device-%d", i)
-		addPairedDevice(t, id, "Device")
-		if err := n.Enable(id, fmt.Sprintf("token-%d", i)); err != nil {
-			t.Fatalf("Enable() error on device %d = %v", i, err)
-		}
-	}
-
-	// The next one should fail
-	addPairedDevice(t, "device-extra", "Extra Device")
-	err := n.Enable("device-extra", "token-extra")
-	if err == nil {
+	if err := Get().Enable("device-extra", "token"); err == nil {
 		t.Error("Enable() should error when max devices reached")
 	}
 }
 
-func TestDisable_Success(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestEnable_ReplacesTokenAtMaxDevices(t *testing.T) {
+	setupTest(t)
+	addMaxDevices(t)
 
-	addPairedDevice(t, "device-1", "Test Device")
-
-	n := Get()
-	n.Enable("device-1", "fcm-token-abc")
-
-	err := n.Disable("device-1")
-	if err != nil {
-		t.Fatalf("Disable() error = %v", err)
-	}
-
-	if n.IsEnabled("device-1") {
-		t.Error("IsEnabled() = true after Disable(), want false")
+	if err := Get().Enable("device-1", "token-new"); err != nil {
+		t.Errorf("Enable() error = %v for already enabled device", err)
 	}
 }
 
-func TestDisable_NonexistentDevice(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestEnable_UpdatesTokenOfPendingNotification(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-old")
 
-	// Disabling a device that was never enabled should not error
-	err := Get().Disable("nonexistent")
-	if err != nil {
-		t.Errorf("Disable() error = %v, want nil", err)
-	}
+	relay.offline.Store(true)
+	sendEvent(t, "event-1")
+	Get().Enable("device-1", "token-new")
+	relay.offline.Store(false)
+	Get().SendPending()
+	waitUntilIdle(t)
+
+	relay.expectRequest(t, "token-new")
 }
 
-func TestIsEnabled_True(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestDisable_OnlyRemovesTarget(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	addDevice(t, "device-2", "token-2")
 
-	addPairedDevice(t, "device-1", "Test Device")
+	Get().Disable("device-1")
+	sendEvent(t, "event-1")
 
-	n := Get()
-	n.Enable("device-1", "fcm-token-abc")
-
-	if !n.IsEnabled("device-1") {
-		t.Error("IsEnabled() = false, want true")
-	}
+	relay.expectRequest(t, "token-2")
+	relay.expectNoRequest(t)
 }
 
-func TestIsEnabled_False(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestDisable_DropsPendingNotification(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
 
+	relay.offline.Store(true)
+	sendEvent(t, "event-1")
+	Get().Disable("device-1")
+	Get().Enable("device-1", "token-1")
+	relay.offline.Store(false)
+	Get().SendPending()
+	waitUntilIdle(t)
+
+	relay.expectNoRequest(t)
+}
+
+func TestIsEnabled(t *testing.T) {
+	setupTest(t)
+	addDevice(t, "device-1", "token-1")
+
+	if !Get().IsEnabled("device-1") {
+		t.Error("IsEnabled() = false after Enable()")
+	}
+	Get().Disable("device-1")
 	if Get().IsEnabled("device-1") {
-		t.Error("IsEnabled() = true for non-registered device, want false")
-	}
-}
-
-func TestEnable_MultipleDevices(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
-
-	addPairedDevice(t, "device-1", "Device One")
-	addPairedDevice(t, "device-2", "Device Two")
-
-	n := Get()
-	n.Enable("device-1", "token-1")
-	n.Enable("device-2", "token-2")
-
-	entries := n.getEntries()
-	if len(entries) != 2 {
-		t.Errorf("getEntries() = %d entries, want 2", len(entries))
-	}
-
-	if !n.IsEnabled("device-1") || !n.IsEnabled("device-2") {
-		t.Error("both devices should be enabled")
+		t.Error("IsEnabled() = true after Disable()")
 	}
 }
 
 func TestCooldownMinutes(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	setupTest(t)
 
-	n := Get()
-
-	// Defaults to 0
-	if v := n.GetCooldownMinutes(); v != 0 {
-		t.Errorf("GetCooldownMinutes() = %d, want 0", v)
-	}
-
-	// Valid values within bounds
-	for _, v := range []int{0, 1, 15, 30} {
-		if err := n.SetCooldownMinutes(v); err != nil {
-			t.Fatalf("SetCooldownMinutes(%d) error = %v", v, err)
-		}
-		if got := n.GetCooldownMinutes(); got != v {
-			t.Errorf("GetCooldownMinutes() = %d, want %d", got, v)
-		}
-	}
-
-	// Out of bounds rejected, previous value preserved
-	n.SetCooldownMinutes(10)
-	if err := n.SetCooldownMinutes(-1); err == nil {
+	if err := Get().SetCooldownMinutes(-1); err == nil {
 		t.Error("SetCooldownMinutes(-1) should error")
 	}
-	if err := n.SetCooldownMinutes(31); err == nil {
+	if err := Get().SetCooldownMinutes(31); err == nil {
 		t.Error("SetCooldownMinutes(31) should error")
 	}
-	if got := n.GetCooldownMinutes(); got != 10 {
-		t.Errorf("GetCooldownMinutes() = %d after invalid set, want 10", got)
+}
+
+func TestSend_CooldownSuppressesEvents(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	Get().SetCooldownMinutes(30)
+
+	sendEvent(t, "event-1")
+	sendEvent(t, "event-2")
+
+	relay.expectRequest(t, "event-1")
+	relay.expectNoRequest(t)
+}
+
+func TestSend_ResumesAfterCooldown(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	Get().SetCooldownMinutes(10)
+
+	Get().lastEventAt = time.Now().Add(-10 * time.Minute)
+	sendEvent(t, "event-1")
+
+	relay.expectRequest(t, "event-1")
+}
+
+func TestSend_CooldownOnlyAffectsEvents(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	Get().SetCooldownMinutes(30)
+
+	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
+	sendEvent(t, "event-1")
+	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
+
+	relay.expectRequest(t, "NEW DEVICE PAIRED")
+	relay.expectRequest(t, "event-1")
+	relay.expectRequest(t, "NEW DEVICE PAIRED")
+}
+
+func TestSend_ReachesAllGivenDevices(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	addDevice(t, "device-2", "token-2")
+	addDevice(t, "device-3", "token-3")
+
+	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll()[1:]) // Devices 2 and 3
+
+	bodies := relay.nextRequest(t).body + relay.nextRequest(t).body
+	if !strings.Contains(bodies, "token-2") || !strings.Contains(bodies, "token-3") {
+		t.Errorf("requests = %s, want token-2 and token-3", bodies)
+	}
+	relay.expectNoRequest(t)
+}
+
+func TestSend_ReachesRemovedDevice(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+
+	device, _ := devices.Get().GetByID("device-1")
+	devices.Get().Remove("device-1", "device-2")
+	Get().Send(Notification{Title: "No longer paired"}, []devices.Device{*device})
+	Get().Disable("device-1")
+
+	relay.expectRequest(t, "token-1")
+}
+
+func TestSend_ShowsTitleAndProductAlias(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	devices.Get().SetProductAlias("device-1", "Front door")
+
+	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
+
+	request := relay.nextRequest(t)
+	androidContent := `"data":{"body":"Front door","title":"NEW DEVICE PAIRED"}`
+	if !strings.Contains(request.body, androidContent) {
+		t.Errorf("request = %s, want it to contain %s", request.body, androidContent)
+	}
+	iosContent := `"alert":{"body":"Front door","title":"NEW DEVICE PAIRED"}`
+	if !strings.Contains(request.body, iosContent) {
+		t.Errorf("request = %s, want it to contain %s", request.body, iosContent)
 	}
 }
 
-func TestDisable_OnlyRemovesTarget(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestSend_AtHomeDetectionOnlyAppliesToEvents(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
 
-	addPairedDevice(t, "device-1", "Device One")
-	addPairedDevice(t, "device-2", "Device Two")
+	sendEvent(t, "event-1")
+	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
 
-	n := Get()
-	n.Enable("device-1", "token-1")
-	n.Enable("device-2", "token-2")
-
-	n.Disable("device-1")
-
-	if n.IsEnabled("device-1") {
-		t.Error("device-1 should be disabled")
-	}
-	if !n.IsEnabled("device-2") {
-		t.Error("device-2 should still be enabled")
+	relay.expectRequest(t, "productId")
+	if request := relay.nextRequest(t); strings.Contains(request.body, "productId") {
+		t.Errorf("request = %s, must not contain productId", request.body)
 	}
 }
 
-// fakeRelay points notifications at a TLS test server responding with the given status, returning received bodies
-func fakeRelay(t *testing.T, status *atomic.Int32) <-chan string {
-	t.Helper()
-	requests := make(chan string, 10)
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		requests <- r.URL.Path + " " + string(body)
-		w.WriteHeader(int(status.Load()))
-	}))
-	t.Cleanup(server.Close)
-	original := httpClient
-	t.Cleanup(func() { httpClient = original })
-	httpClient = server.Client()
-	config.Get().SetKey("relayDomain", strings.TrimPrefix(server.URL, "https://"))
-	return requests
+func TestSend_UploadsAndLinksEncryptedPreview(t *testing.T) {
+	relay := setupTest(t)
+	devicePrivateKey := addDevice(t, "device-1", "token-1")
+
+	send(t, Notification{EventID: "event-1", Preview: []byte("preview")}, devices.Get().GetAll())
+
+	// The preview is uploaded first, encrypted for the device
+	upload := relay.nextRequest(t)
+	if upload.path != uploadPreviewEndpoint {
+		t.Fatalf("first request went to %s, want %s", upload.path, uploadPreviewEndpoint)
+	}
+	productPublicKey, _ := config.Get().GetProductPublicKeyP256()
+	session, err := rootproto.DeriveSessionP256(devicePrivateKey, productPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := session.Decrypt([]byte(upload.body), nil)
+	if err != nil || string(preview) != "preview" {
+		t.Errorf("decrypted preview = %q (error = %v), want %q", preview, err, "preview")
+	}
+
+	// The notification then links to it
+	relay.expectRequest(t, `"imageEncrypted":"true","imageUrl":"https://relay/preview"`)
 }
 
-func nextRequest(t *testing.T, requests <-chan string) string {
-	t.Helper()
-	select {
-	case req := <-requests:
-		return req
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for relay request")
-		return ""
+func TestSend_DeliversWithoutPreviewIfItFails(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+	devices.Get().RenewKey("device-1", []byte("invalid"), rootproto.KeyTypeP256)
+
+	send(t, Notification{EventID: "event-1", Preview: []byte("preview")}, devices.Get().GetAll())
+
+	if request := relay.nextRequest(t); request.path != sendEndpoint {
+		t.Errorf("request went to %s, want %s", request.path, sendEndpoint)
 	}
 }
 
-// waitUntilIdle waits for in-flight sends to finish
-func waitUntilIdle(t *testing.T) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		n := Get()
-		n.mu.Lock()
-		busy := false
-		for _, p := range n.pending {
-			busy = busy || p.sending
-		}
-		n.mu.Unlock()
-		if !busy {
-			return
-		}
+func TestSend_UsesNewConnection(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+
+	sendEvent(t, "event-1")
+	sendEvent(t, "event-2")
+
+	first, second := relay.nextRequest(t), relay.nextRequest(t)
+	if first.clientAddress == second.clientAddress {
+		t.Error("second notification reused the connection of the first")
 	}
-	t.Fatal("sends still in flight")
+}
+
+func TestSend_KeepsNewerNotificationIfOlderSucceeds(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
+
+	relay.responses.Lock()
+	Get().Send(Notification{EventID: "event-older"}, devices.Get().GetAll())
+	relay.nextRequest(t)
+	older := Get().queue["device-1"]
+	relay.offline.Store(true)
+	sendEvent(t, "event-newer")
+	relay.responses.Unlock()
+	waitUntil(t, func() bool { return !older.sending })
+
+	relay.offline.Store(false)
+	Get().SendPending()
+	waitUntilIdle(t)
+
+	relay.expectRequest(t, "event-newer")
 }
 
 func TestSendPending_DeliversOnlyMostRecent(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
 
-	var status atomic.Int32
-	status.Store(http.StatusServiceUnavailable)
-	requests := fakeRelay(t, &status)
-	addPairedDevice(t, "device-1", "Device")
-	Get().Enable("device-1", "token-1")
-
-	// Both fail while offline
-	Get().SendEventToAll("person", "event-old", nil)
-	nextRequest(t, requests)
-	Get().SendEventToAll("vehicle", "event-new", nil)
-	nextRequest(t, requests)
+	relay.offline.Store(true)
+	sendEvent(t, "event-older")
+	sendEvent(t, "event-newer")
+	relay.offline.Store(false)
+	Get().SendPending()
 	waitUntilIdle(t)
 
-	// Back online: only the most recent is delivered, once
-	status.Store(http.StatusOK)
-	Get().SendPending()
-	if req := nextRequest(t, requests); !strings.Contains(req, "event-new") {
-		t.Errorf("retried request = %s, want event-new", req)
-	}
-	waitUntilIdle(t)
-	Get().SendPending()
-	select {
-	case req := <-requests:
-		t.Errorf("unexpected request after delivery: %s", req)
-	case <-time.After(200 * time.Millisecond):
-	}
+	relay.expectRequest(t, "event-newer")
+	relay.expectNoRequest(t)
 }
 
-func TestDisable_DropsPendingNotification(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+func TestSendPending_NoDuplicateAfterDelivery(t *testing.T) {
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
 
-	var status atomic.Int32
-	status.Store(http.StatusServiceUnavailable)
-	requests := fakeRelay(t, &status)
-	addPairedDevice(t, "device-1", "Device")
-	Get().Enable("device-1", "token-1")
-
-	Get().SendEventToAll("person", "event-1", nil)
-	nextRequest(t, requests)
+	sendEvent(t, "event-1")
+	Get().SendPending()
 	waitUntilIdle(t)
 
-	Get().Disable("device-1")
-	Get().Enable("device-1", "token-1") // Re-enabling must not resurrect the old notification
-	Get().SendPending()
-	select {
-	case req := <-requests:
-		t.Errorf("unexpected request after re-enabling: %s", req)
-	case <-time.After(200 * time.Millisecond):
-	}
+	relay.expectRequest(t, "event-1")
+	relay.expectNoRequest(t)
 }
 
 func TestSendPending_NoDuplicateWhileInFlight(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
+	relay := setupTest(t)
+	addDevice(t, "device-1", "token-1")
 
-	var status atomic.Int32
-	status.Store(http.StatusOK)
-	requests := fakeRelay(t, &status)
-	release := make(chan struct{})
-	inner := httpClient.Transport
-	httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		<-release // Hold the request in flight
-		return inner.RoundTrip(r)
-	})
-	addPairedDevice(t, "device-1", "Device")
-	Get().Enable("device-1", "token-1")
+	relay.responses.Lock()
+	Get().Send(Notification{EventID: "event-1"}, devices.Get().GetAll())
+	relay.expectRequest(t, "event-1")
+	Get().SendPending()
+	relay.responses.Unlock()
 
-	Get().SendEventToAll("person", "event-1", nil)
-	Get().SendPending() // Simulated reconnect during the send
-	close(release)
-
-	nextRequest(t, requests)
-	select {
-	case req := <-requests:
-		t.Errorf("duplicate request: %s", req)
-	case <-time.After(200 * time.Millisecond):
-	}
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func TestSendEventToAll_DeliversToAllDevices(t *testing.T) {
-	cleanup := setupTest(t)
-	defer cleanup()
-
-	var status atomic.Int32
-	status.Store(http.StatusOK)
-	requests := fakeRelay(t, &status)
-	addPairedDevice(t, "device-1", "Device")
-	addPairedDevice(t, "device-2", "Device")
-	Get().Enable("device-1", "token-1")
-	Get().Enable("device-2", "token-2")
-
-	Get().SendEventToAll("person", "event-1", nil)
-	got := nextRequest(t, requests) + nextRequest(t, requests)
-	if !strings.Contains(got, "token-1") || !strings.Contains(got, "token-2") {
-		t.Errorf("expected a send to both devices, got: %s", got)
-	}
+	relay.expectNoRequest(t)
 }

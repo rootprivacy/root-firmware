@@ -3,6 +3,7 @@ package devices
 import (
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,7 @@ type Device struct {
 
 type Devices struct {
 	mu       sync.Mutex
-	onRemove func(deviceID string)
+	onRemove func(device Device, removedByDeviceID string)
 }
 
 var instance *Devices
@@ -62,9 +63,9 @@ func (d *Devices) GetByID(id string) (*Device, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	devices := d.getDevices()
-	for _, dev := range devices {
-		if dev.ID == id {
-			return &dev, true
+	for _, device := range devices {
+		if device.ID == id {
+			return &device, true
 		}
 	}
 	return nil, false
@@ -79,9 +80,9 @@ func (d *Devices) Add(id, name string, publicKey []byte, publicKeyType string) e
 
 	// Remove if already exists (even if this device already exists, we want to freshly pair it with the new key etc.)
 	filtered := []Device{}
-	for _, dev := range devices {
-		if dev.ID != id {
-			filtered = append(filtered, dev)
+	for _, device := range devices {
+		if device.ID != id {
+			filtered = append(filtered, device)
 		}
 	}
 
@@ -106,8 +107,8 @@ func (d *Devices) RenewKey(id string, publicKey []byte, publicKeyType string) er
 	devices := d.getDevices()
 
 	// Find and update the device's public key
-	for i, dev := range devices {
-		if dev.ID == id {
+	for i, device := range devices {
+		if device.ID == id {
 			devices[i].PublicKey = publicKey
 			devices[i].PublicKeyType = publicKeyType
 			return config.Get().SetKey("connectedDevices", devices)
@@ -130,8 +131,8 @@ func (d *Devices) SetProductAlias(id string, alias string) error {
 
 	devices := d.getDevices()
 
-	for i, dev := range devices {
-		if dev.ID == id {
+	for i, device := range devices {
+		if device.ID == id {
 			devices[i].ProductAlias = alias
 			return config.Get().SetKey("connectedDevices", devices)
 		}
@@ -141,21 +142,21 @@ func (d *Devices) SetProductAlias(id string, alias string) error {
 }
 
 // OnRemove registers a callback that is invoked after a device is removed
-func (d *Devices) OnRemove(fn func(deviceID string)) {
+func (d *Devices) OnRemove(fn func(device Device, removedByDeviceID string)) {
 	d.onRemove = fn
 }
 
 // Remove immediately removes a device and invokes the onRemove callback
-func (d *Devices) Remove(deviceID string) error {
+func (d *Devices) Remove(deviceID, removedByDeviceID string) error {
 	d.mu.Lock()
 	devices := d.getDevices()
-	filtered := []Device{}
-	for _, dev := range devices {
-		if dev.ID != deviceID {
-			filtered = append(filtered, dev)
-		}
+	index := slices.IndexFunc(devices, func(device Device) bool { return device.ID == deviceID })
+	if index == -1 {
+		d.mu.Unlock()
+		return nil // Already removed, e.g. by another device
 	}
-	err := config.Get().SetKey("connectedDevices", filtered)
+	removedDevice := devices[index]
+	err := config.Get().SetKey("connectedDevices", slices.Delete(devices, index, index+1))
 	d.mu.Unlock()
 	if err != nil {
 		return err
@@ -163,7 +164,7 @@ func (d *Devices) Remove(deviceID string) error {
 
 	// Called without the lock to avoid deadlocks
 	if d.onRemove != nil {
-		d.onRemove(deviceID)
+		d.onRemove(removedDevice, removedByDeviceID)
 	}
 	return nil
 }
