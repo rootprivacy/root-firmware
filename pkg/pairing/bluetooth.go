@@ -33,6 +33,7 @@ var (
 	scanQRCharUUID           = ble.MustParse("2c8b0a8e-5f3d-4a9b-8e7c-1d4f6a8b9c2e")
 	viewfinderCharUUID       = ble.MustParse("3d9e1f7a-4b6c-5e8d-9f0a-1b2c3d4e5f6a")
 	pairCharUUID             = ble.MustParse("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
+	pairStatusCharUUID       = ble.MustParse("8967acf4-485e-434c-a0fb-ae25ef25e638")
 	productPublicKeyCharUUID = ble.MustParse("2d7c0e8f-5a3b-4c1d-8e6a-0f4b9d2c7e1a")
 	wifiNetworksCharUUID     = ble.MustParse("c2be2bc9-cee3-40ae-af50-f9959f25ee5b")
 	wifiStatusCharUUID       = ble.MustParse("d96453d5-1f49-47d6-8cbd-ac5547fc51a9")
@@ -48,6 +49,8 @@ type operationStatus struct {
 }
 
 var pairingStatus operationStatus
+var devicePairStatus operationStatus
+var devicePaired bool
 var wifiStatus operationStatus
 var relayStatus operationStatus
 var wifiNetworksCache []wifi.Network
@@ -256,6 +259,32 @@ func initBLE() error {
 			return
 		}
 		writeSuccess(rsp, nil)
+	}))
+
+	// Pair status characteristic (write device ID, read to get whether device is paired)
+	pairStatusChar := svc.NewCharacteristic(pairStatusCharUUID)
+	pairStatusChar.HandleWrite(ble.WriteHandlerFunc(func(req ble.Request, rsp ble.ResponseWriter) {
+		var statusReq struct {
+			DeviceID string `cbor:"deviceId"`
+		}
+		if err := cbor.Unmarshal(req.Data(), &statusReq); err != nil {
+			log.Printf("BLE: Failed to parse pair status request: %v", err)
+			devicePairStatus = operationStatus{completed: true, success: false, error: "Failed to parse request"}
+			return
+		}
+		_, devicePaired = devices.Get().GetByID(statusReq.DeviceID)
+		devicePairStatus = operationStatus{completed: true, success: true}
+	}))
+	pairStatusChar.HandleRead(ble.ReadHandlerFunc(func(req ble.Request, rsp ble.ResponseWriter) {
+		if !devicePairStatus.completed {
+			writeError(rsp, "No pair status available")
+			return
+		}
+		if !devicePairStatus.success {
+			writeError(rsp, devicePairStatus.error)
+			return
+		}
+		writeSuccess(rsp, map[string]any{"paired": devicePaired})
 	}))
 
 	// Get product public key characteristic (read-only)

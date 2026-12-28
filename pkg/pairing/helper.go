@@ -178,7 +178,7 @@ func (b *Pairing) PairDevice(deviceID, deviceName string, devicePublicKey []byte
 
 	// Notify other paired devices of the newly paired one
 	others := slices.DeleteFunc(devices.Get().GetAll(), func(d devices.Device) bool { return d.ID == deviceID })
-	notifications.Get().Send(notifications.Notification{Title: "New device paired"}, others)
+	notifications.Get().Send(notifications.Notification{Title: "New device paired", OpenProduct: true}, others)
 
 	// Play success sound
 	sfx.Get().PlayPairingSuccess()

@@ -212,9 +212,11 @@ func (m *ML) check() {
 		}
 		if !events.IsEventTypeMuted(eventType) {
 			notifications.Get().Send(notifications.Notification{
-				Title:   eventType + " detected",
-				EventID: m.recordingID,
-				Preview: m.recordingPreview,
+				Title:           eventType + " detected",
+				EventID:         m.recordingID,
+				Preview:         m.recordingPreview,
+				AtHomeDetection: true,
+				OpenProduct:     true,
 			}, devices.Get().GetAll())
 		}
 	} else if time.Since(m.recordingStart) >= m.recordingSplitAfter {

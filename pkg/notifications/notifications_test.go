@@ -330,7 +330,8 @@ func TestSend_ShowsTitleAndProductAlias(t *testing.T) {
 	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
 
 	request := relay.nextRequest(t)
-	androidContent := `"data":{"body":"Front door","title":"NEW DEVICE PAIRED"}`
+	productID, _ := config.Get().GetKey("id")
+	androidContent := fmt.Sprintf(`"data":{"body":"Front door","productId":"%s","title":"NEW DEVICE PAIRED"}`, productID)
 	if !strings.Contains(request.body, androidContent) {
 		t.Errorf("request = %s, want it to contain %s", request.body, androidContent)
 	}
@@ -340,16 +341,24 @@ func TestSend_ShowsTitleAndProductAlias(t *testing.T) {
 	}
 }
 
-func TestSend_AtHomeDetectionOnlyAppliesToEvents(t *testing.T) {
+func TestSend_IncludesOnlyRequestedFlags(t *testing.T) {
 	relay := setupTest(t)
 	addDevice(t, "device-1", "token-1")
 
-	sendEvent(t, "event-1")
-	send(t, Notification{Title: "New device paired"}, devices.Get().GetAll())
+	send(t, Notification{Title: "Flags", AtHomeDetection: true, OpenProduct: true}, devices.Get().GetAll())
+	request := relay.nextRequest(t)
+	for _, flag := range []string{`"atHomeDetection":"true"`, `"openProduct":"true"`} {
+		if !strings.Contains(request.body, flag) {
+			t.Errorf("request = %s, want it to contain %s", request.body, flag)
+		}
+	}
 
-	relay.expectRequest(t, "productId")
-	if request := relay.nextRequest(t); strings.Contains(request.body, "productId") {
-		t.Errorf("request = %s, must not contain productId", request.body)
+	send(t, Notification{Title: "No flags"}, devices.Get().GetAll())
+	request = relay.nextRequest(t)
+	for _, flag := range []string{"atHomeDetection", "openProduct"} {
+		if strings.Contains(request.body, flag) {
+			t.Errorf("request = %s, must not contain %s", request.body, flag)
+		}
 	}
 }
 

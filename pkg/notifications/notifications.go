@@ -32,9 +32,11 @@ type NotificationDevice struct {
 }
 
 type Notification struct {
-	Title   string
-	EventID string // Only for event detections (cooldown applies + at-home detection)
-	Preview []byte
+	Title           string
+	EventID         string // Only for event detections (cooldown applies)
+	Preview         []byte
+	AtHomeDetection bool // Suppress notification while user is at home
+	OpenProduct     bool // Tap notification to open product view
 }
 
 type pendingNotification struct {
@@ -201,12 +203,18 @@ func (n *Notifications) getRelayAndProductID() (string, string, error) {
 func (n *Notifications) sendNotification(relayDomain, productID, deviceID, fcmToken string, notification *pendingNotification) bool {
 	title := strings.ToUpper(notification.Title)
 	data := map[string]string{
-		"title": title,
-		"body":  notification.body,
+		"title":     title,
+		"body":      notification.body,
+		"productId": productID,
 	}
 	if notification.EventID != "" {
 		data["eventId"] = notification.EventID
-		data["productId"] = productID // Lets the client mute events of nearby products (at-home detection)
+	}
+	if notification.AtHomeDetection {
+		data["atHomeDetection"] = "true"
+	}
+	if notification.OpenProduct {
+		data["openProduct"] = "true"
 	}
 	if notification.Preview != nil {
 		if imageURL := n.uploadEncryptedPreview(relayDomain, deviceID, notification.Preview); imageURL != "" {
