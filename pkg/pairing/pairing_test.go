@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-ble/ble"
+
 	"root-firmware/pkg/config"
 	"root-firmware/pkg/devices"
 	"root-firmware/pkg/globals"
@@ -119,11 +121,14 @@ func TestGetViewfinderChunks_2BitEncoding(t *testing.T) {
 
 // --- Pairing code tests ---
 
+// fakeConn stands in for a BLE connection, each instance is a distinct connection
+type fakeConn struct{ ble.Conn }
+
 func TestGenerateCode_Format(t *testing.T) {
 	cleanup := setupTestPairing(t)
 	defer cleanup()
 
-	code := GetHelper().GenerateCode()
+	code := GetHelper().GenerateCode(&fakeConn{})
 
 	if len(code) != 8 {
 		t.Errorf("code length = %d, want 8", len(code))
@@ -143,7 +148,7 @@ func TestGenerateCode_Unique(t *testing.T) {
 
 	codes := make(map[string]bool)
 	for range 10 {
-		code := GetHelper().GenerateCode()
+		code := GetHelper().GenerateCode(&fakeConn{})
 		if codes[code] {
 			t.Errorf("duplicate code generated: %s", code)
 		}
@@ -157,7 +162,7 @@ func TestGenerateCode_SetsExpiry(t *testing.T) {
 
 	helper := GetHelper()
 	before := time.Now()
-	helper.GenerateCode()
+	helper.GenerateCode(&fakeConn{})
 	after := time.Now()
 
 	helper.mu.Lock()
@@ -178,7 +183,7 @@ func TestPairDevice_NoCodeGenerated(t *testing.T) {
 
 	helper := GetHelper()
 
-	err := helper.PairDevice("device-123", "Test Device", []byte{0x01, 0x02})
+	err := helper.PairDevice(&fakeConn{}, "device-123", "Test Device", []byte{0x01, 0x02})
 	if err == nil {
 		t.Error("PairDevice() should error when no code generated")
 	}
@@ -189,10 +194,36 @@ func TestPairDevice_CodeNotVerified(t *testing.T) {
 	defer cleanup()
 
 	helper := GetHelper()
-	helper.GenerateCode()
+	conn := &fakeConn{}
+	helper.GenerateCode(conn)
 
-	err := helper.PairDevice("device-123", "Test Device", []byte{0x01, 0x02})
+	err := helper.PairDevice(conn, "device-123", "Test Device", []byte{0x01, 0x02})
 	if err == nil {
 		t.Error("PairDevice() should error when code not verified")
+	}
+}
+
+func TestScanQRCode_OtherConnection(t *testing.T) {
+	cleanup := setupTestPairing(t)
+	defer cleanup()
+
+	helper := GetHelper()
+	helper.GenerateCode(&fakeConn{})
+
+	if err := helper.ScanQRCode(&fakeConn{}); err == nil {
+		t.Error("ScanQRCode() should error for a connection that didn't request the code")
+	}
+}
+
+func TestPairDevice_OtherConnection(t *testing.T) {
+	cleanup := setupTestPairing(t)
+	defer cleanup()
+
+	helper := GetHelper()
+	helper.GenerateCode(&fakeConn{})
+	helper.code.CodeVerified = true // As if the owner's QR code was scanned
+
+	if err := helper.PairDevice(&fakeConn{}, "device-123", "Test Device", []byte{0x01, 0x02}); err == nil {
+		t.Error("PairDevice() should error for a connection that didn't request the code")
 	}
 }

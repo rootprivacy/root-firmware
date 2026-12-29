@@ -51,7 +51,7 @@ type operationStatus struct {
 var pairingStatus operationStatus
 var devicePairStatus operationStatus
 var devicePaired bool
-var wifiStatus operationStatus
+var wifiStatus atomic.Pointer[operationStatus]
 var relayStatus operationStatus
 var wifiNetworksCache []wifi.Network
 var wifiNetworksCacheMu sync.Mutex
@@ -144,7 +144,7 @@ func initBLE() error {
 		viewfinderChunksCache = nil
 		viewfinderChunksCacheMu.Unlock()
 
-		code := GetHelper().GenerateCode()
+		code := GetHelper().GenerateCode(req.Conn())
 		if err := writeSuccess(rsp, map[string]any{"code": code}); err != nil {
 			writeError(rsp, err.Error())
 		}
@@ -153,7 +153,7 @@ func initBLE() error {
 	// Scan QR characteristic (read to trigger QR scan and verification)
 	scanQRChar := svc.NewCharacteristic(scanQRCharUUID)
 	scanQRChar.HandleRead(ble.ReadHandlerFunc(func(req ble.Request, rsp ble.ResponseWriter) {
-		err := GetHelper().ScanQRCode()
+		err := GetHelper().ScanQRCode(req.Conn())
 		if err != nil {
 			log.Printf("BLE: QR scan/verification failed: %v", err)
 			writeError(rsp, err.Error())
@@ -240,7 +240,7 @@ func initBLE() error {
 			return
 		}
 
-		if err := GetHelper().PairDevice(pairReq.DeviceID, pairReq.DeviceName, pairReq.DevicePublicKey); err != nil {
+		if err := GetHelper().PairDevice(req.Conn(), pairReq.DeviceID, pairReq.DeviceName, pairReq.DevicePublicKey); err != nil {
 			log.Printf("BLE: Pairing failed: %v", err)
 			pairingStatus = operationStatus{completed: true, success: false, error: err.Error()}
 			return
@@ -354,7 +354,7 @@ func initBLE() error {
 		decrypted, err := decryptAndVerify(req.Data())
 		if err != nil {
 			log.Printf("BLE: WiFi decrypt failed: %v", err)
-			wifiStatus = operationStatus{completed: true, success: false, error: "Decryption failed"}
+			wifiStatus.Store(&operationStatus{completed: true, success: false, error: "Decryption failed"})
 			return
 		}
 
@@ -365,29 +365,30 @@ func initBLE() error {
 		}
 		if err := cbor.Unmarshal(decrypted, &wifiReq); err != nil {
 			log.Printf("BLE: WiFi parse failed: %v", err)
-			wifiStatus = operationStatus{completed: true, success: false, error: "Failed to parse request"}
+			wifiStatus.Store(&operationStatus{completed: true, success: false, error: "Failed to parse request"})
 			return
 		}
 
 		// Start connection in background, return immediately
-		wifiStatus = operationStatus{completed: false}
+		wifiStatus.Store(&operationStatus{completed: false})
 		go func() {
 			if err := wifi.Get().Connect(wifiReq.SSID, wifiReq.Password, wifiReq.CountryCode); err != nil {
 				log.Printf("BLE: WiFi connection to %s failed: %v", wifiReq.SSID, err)
-				wifiStatus = operationStatus{completed: true, success: false, error: err.Error()}
+				wifiStatus.Store(&operationStatus{completed: true, success: false, error: err.Error()})
 				return
 			}
 			log.Printf("BLE: WiFi configured: %s", wifiReq.SSID)
-			wifiStatus = operationStatus{completed: true, success: true}
+			wifiStatus.Store(&operationStatus{completed: true, success: true})
 		}()
 	}))
 	wifiConnectChar.HandleRead(ble.ReadHandlerFunc(func(req ble.Request, rsp ble.ResponseWriter) {
-		if !wifiStatus.completed {
+		status := wifiStatus.Load()
+		if status == nil || !status.completed {
 			writeSuccess(rsp, map[string]any{"status": "pending"})
 			return
 		}
-		if !wifiStatus.success {
-			writeError(rsp, wifiStatus.error)
+		if !status.success {
+			writeError(rsp, status.error)
 			return
 		}
 		writeSuccess(rsp, nil)

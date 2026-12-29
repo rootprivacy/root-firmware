@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-ble/ble"
 	rootproto "github.com/rootprivacy/root-e2ee-protocol/go-server"
 
 	"root-firmware/pkg/devices"
@@ -29,6 +30,7 @@ type PairingCode struct {
 	Code         string
 	ExpiresAt    time.Time
 	CodeVerified bool
+	Owner        ble.Conn // Connection that requested the code (so other/future connections can't use it)
 }
 
 type Pairing struct {
@@ -57,7 +59,7 @@ func GetHelper() *Pairing {
 }
 
 // GenerateCode creates a new 8-digit pairing code
-func (b *Pairing) GenerateCode() string {
+func (b *Pairing) GenerateCode(conn ble.Conn) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -70,6 +72,7 @@ func (b *Pairing) GenerateCode() string {
 		Code:         fmt.Sprintf("%08d", n.Int64()),
 		ExpiresAt:    time.Now().Add(codeExpiry),
 		CodeVerified: false,
+		Owner:        conn,
 	}
 
 	return b.code.Code
@@ -77,7 +80,7 @@ func (b *Pairing) GenerateCode() string {
 
 // ScanQRCode captures a frame and attempts to read a QR code
 // Verifies it matches the expected code and marks it as verified
-func (b *Pairing) ScanQRCode() error {
+func (b *Pairing) ScanQRCode(conn ble.Conn) error {
 	b.mu.Lock()
 
 	// Rate limiting
@@ -87,8 +90,8 @@ func (b *Pairing) ScanQRCode() error {
 	}
 	b.lastScanAttempt = time.Now()
 
-	// Check if code exists and hasn't expired
-	if b.code == nil || time.Now().After(b.code.ExpiresAt) {
+	// Check if code exists, belongs to this connection and hasn't expired
+	if b.code == nil || b.code.Owner != conn || time.Now().After(b.code.ExpiresAt) {
 		b.mu.Unlock()
 		return fmt.Errorf("no active pairing code")
 	}
@@ -113,7 +116,7 @@ func (b *Pairing) ScanQRCode() error {
 	defer b.mu.Unlock()
 
 	// Re-check code still exists and matches what we read earlier
-	if b.code == nil || b.code.Code != expectedCode {
+	if b.code == nil || b.code.Code != expectedCode || b.code.Owner != conn {
 		return fmt.Errorf("pairing code changed during scan")
 	}
 
@@ -159,12 +162,12 @@ func (b *Pairing) ScanWiFiNetworks() ([]wifi.Network, error) {
 }
 
 // PairDevice pairs a device after QR code verification
-func (b *Pairing) PairDevice(deviceID, deviceName string, devicePublicKey []byte) error {
+func (b *Pairing) PairDevice(conn ble.Conn, deviceID, deviceName string, devicePublicKey []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	// Verify code was scanned and verified via QR
-	if b.code == nil || !b.code.CodeVerified || time.Now().After(b.code.ExpiresAt) {
+	if b.code == nil || !b.code.CodeVerified || b.code.Owner != conn || time.Now().After(b.code.ExpiresAt) {
 		return fmt.Errorf("code not verified or expired")
 	}
 
